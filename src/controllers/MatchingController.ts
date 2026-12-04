@@ -335,21 +335,47 @@ export const getFilteredUsers = async (req: Request, res: Response) => {
                     include: {
                         course: true
                     }
-                }
+                },
             },
             orderBy: {
                 name: 'asc'
             }
         });
+        const ratings = await prisma.review.groupBy({
+                by: ["reviewee_id"],
+                where: {
+                    reviewee_id: {
+                        notIn: Array.from(excludedUserIds)
+                    }
+                },
+                _avg: {
+                    rating: true
+                },
+                _count: {
+                    rating: true
+                }
+            }
+        )
 
         const filteredUserIds = filterResults.map(p => p.userId);
         const filteredStatus = await mapOnlineStatus(filteredUserIds);
-        const updatedFilteredProfiles = filterResults.map((filterResult) => ({
-            profile: {
-                ...filterResult,
-                onlineStatus: filteredStatus.get(filterResult.userId)
-            }
-        }))
+        const ratingMap = new Map(
+            ratings.map(rating => [rating.reviewee_id, {
+                averageRating: rating._avg.rating,
+                reviewCount: rating._count.rating
+            }])
+        );
+        const updatedFilteredProfiles = filterResults.map((filterResult) => {
+            const rating = ratingMap.get(filterResult.userId);
+            return {
+                profile: {
+                    ...filterResult,
+                    averageRating: rating?.averageRating,
+                    reviewCount: rating?.reviewCount,
+                    onlineStatus: filteredStatus.get(filterResult.userId)
+                }
+            };
+        });
 
         // Return the filter results
         return res.status(200).json({
