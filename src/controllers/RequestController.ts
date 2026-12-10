@@ -6,8 +6,10 @@ import { decrypt } from "../services/message.ts";
 import redis from "../services/redis.ts";
 import notifications from "../routes/notifications.ts";
 import {sendNotification} from "../socket-server/notifications.ts";
+import {hasBlockBetween, getBlockedUserIds} from "../services/block.ts";
 
 export interface Notification  {
+    senderId?: string,
     receiverId: string,
     name?: string,
     profilePicture?: string,
@@ -42,6 +44,14 @@ export const sendConnectionRequest = async (req: Request, res: Response) => {
         if (senderId === receiverId) {
             return res.status(400).json({
                 message: "You cannot request yourself"
+            });
+        }
+
+        // Prevent connection requests if a block exists in either direction
+        const isBlocked = await hasBlockBetween(senderId, receiverId);
+        if (isBlocked) {
+            return res.status(404).json({
+                message: "User not found"
             });
         }
 
@@ -134,6 +144,7 @@ export const sendConnectionRequest = async (req: Request, res: Response) => {
 
             // Create the notification object
             const notificationToSend: Notification = {
+                senderId: senderId,
                 receiverId: receiverProfile.userId,
                 name: receiverProfile.name,
                 profilePicture: receiverProfile.profilePicture || "",
@@ -192,6 +203,16 @@ export const acceptConnectionRequest = async (req: Request, res: Response) => {
             return res.status(403).json({
                 message: "You are not authorized to accept this request"
             });
+        }
+
+        // Prevent accepting a request if a block exists in either direction
+        if (userId) {
+            const isBlocked = await hasBlockBetween(userId, connectionRequest.senderId);
+            if (isBlocked) {
+                return res.status(404).json({
+                    message: "Request not found"
+                });
+            }
         }
 
         // PENDING is the only status that a live request can have
@@ -261,6 +282,7 @@ export const acceptConnectionRequest = async (req: Request, res: Response) => {
 
             // Create the notification object
             const notificationToSend: Notification = {
+                senderId: receiverProfile.userId,
                 receiverId: senderProfile.userId,
                 name: receiverProfile.name,
                 profilePicture: receiverProfile.profilePicture || "",
@@ -290,7 +312,7 @@ export const acceptConnectionRequest = async (req: Request, res: Response) => {
     }
 };
 
-// Method that handles the declining of connect requests between users
+// Method that handles the declining of connect requests between users, from the Recipient
 export const rejectConnectionRequest = async (req: Request, res: Response) => {
     try {
 
@@ -319,6 +341,16 @@ export const rejectConnectionRequest = async (req: Request, res: Response) => {
             });
         }
 
+        // Prevent rejecting/modifying a request if a block exists in either direction
+        if (userId) {
+            const isBlocked = await hasBlockBetween(userId, connectionRequest.senderId);
+            if (isBlocked) {
+                return res.status(404).json({
+                    message: "Request not found"
+                });
+            }
+        }
+
         // Deleting the Thread and ConnectionRequest records to reflect the rejection
         await prisma.$transaction([
             prisma.connectionRequest.delete({
@@ -334,10 +366,12 @@ export const rejectConnectionRequest = async (req: Request, res: Response) => {
             }),
         ]);
 
-        // Invalidate the recipents request cache after they reject a connection request
+        // Invalidate the sender & recipents request cache after they reject a connection request
         await redis.del(`user:${userId}:requests`);
+        await redis.del(`user:${connectionRequest.senderId}:sent-requests`);
+
         await redis.del(`recommendation:${userId}`);
-        await redis.del(`recommendation:${connectionRequest!.senderId}`);
+        await redis.del(`recommendation:${connectionRequest.senderId}`);
 
         return res.status(200).json({
             message: "Request declined"
@@ -351,6 +385,70 @@ export const rejectConnectionRequest = async (req: Request, res: Response) => {
     }
 };
 
+// Tweaked Copy of the rejectConnectionRequest method above
+// Method that handles the cancellation of connect requests between users, from the Sender
+export const cancelConnectionRequest = async (req: Request, res: Response) => {
+    try {
+
+        // Getting the ID of the user that the request was cancelled by, and the requestID itself
+        const userId = (req as any).user?.id;
+        const { requestId } = req.params;
+
+        // Making sure the request exists
+        const connectionRequest = await prisma.connectionRequest.findUnique({
+            where: {
+                id: requestId!
+            },
+        });
+
+        // If there is no connection request record indicate to the user of this
+        if (!connectionRequest) {
+            return res.status(404).json({
+                message: "Request not found"
+            });
+        }
+
+        // Ensuring the logged-in user is the sender of this request
+        if (connectionRequest.senderId !== userId) {
+            return res.status(403).json({
+                message: "You are not authorized to cancel this request"
+            });
+        }
+
+        // Deleting the Thread and ConnectionRequest records to reflect the cancellation
+        await prisma.$transaction([
+            prisma.connectionRequest.delete({
+                where: {
+                    id: requestId!
+                }
+            }),
+
+            prisma.thread.delete({
+                where: {
+                    id: connectionRequest.threadId!
+                }
+            }),
+        ]);
+
+        // Invalidate the sender & recipents request cache after they cancel a connection request
+        await redis.del(`user:${userId}:sent-requests`);
+        await redis.del(`user:${connectionRequest.receiverId}:requests`);
+
+        await redis.del(`recommendation:${userId}`);
+        await redis.del(`recommendation:${connectionRequest.receiverId}`);
+
+        return res.status(200).json({
+            message: "Request cancelled"
+        });
+
+    } catch (error) {
+        console.error("Cancellation Error:", error);
+        return res.status(500).json({
+            message: "Failed to cancel request"
+        });
+    }
+};
+
 // Method that gets the pending requests for the logged-in user, including the thread and intro message
 export const getConnectionRequests = async (req: Request, res: Response) => {
 
@@ -359,15 +457,24 @@ export const getConnectionRequests = async (req: Request, res: Response) => {
         //Get the user's id and their cache key
         const userId = (req as any).user?.id;
         const cacheKey = `user:${userId}:requests`;
+        const blockedUserIds = userId ? await getBlockedUserIds(userId) : [];
+        const blockedSet = new Set(blockedUserIds);
 
         // Get the data in redis with their cache key
         const cachedData = await redis.get(cacheKey);
 
-        // If the cache contains the requests, early return with the data
+        // If the cache contains the requests, filter blocked senders and early return
         if (cachedData) {
+            const cachedRequests = JSON.parse(cachedData);
+            const visibleRequests = cachedRequests.filter(
+                (r: { senderId?: string; sender?: { id?: string; userId?: string } }) => {
+                    const sender = r.senderId ?? r.sender?.userId ?? r.sender?.id;
+                    return sender ? !blockedSet.has(sender) : true;
+                }
+            );
             return res.status(200).json({
                 message: "Requests fetched successfully",
-                requests: JSON.parse(cachedData)
+                requests: visibleRequests
             });
         }
 
@@ -375,7 +482,10 @@ export const getConnectionRequests = async (req: Request, res: Response) => {
         const pendingRequests = await prisma.connectionRequest.findMany({
             where: {
                 receiverId: userId,
-                status: 'PENDING'
+                status: 'PENDING',
+                senderId: {
+                    notIn: blockedUserIds
+                }
             },
             include: {
                 sender: true,
@@ -422,3 +532,97 @@ export const getConnectionRequests = async (req: Request, res: Response) => {
         return res.status(500).json({ message: "Server error", error });
     }
 }
+
+// Method that gets the pending requests FROM the logged-in user, including the thread and intro message - p.much a copy of the above function, just tweaked
+export const getSentRequests = async (req: Request, res: Response) => {
+    try {
+        // Get the authenticated user's ID and cache key
+        const userId = (req as any).user?.id;
+
+        if (!userId) {
+            return res.status(401).json({
+                message: "Unauthorized"
+            });
+        }
+
+        // Use a separate cache key for outgoing requests
+        const cacheKey = `user:${userId}:sent-requests`;
+
+        // Check Redis for cached outgoing requests
+        const cachedData = await redis.get(cacheKey);
+
+        if (cachedData) {
+            return res.status(200).json({
+                message: "Sent requests fetched successfully",
+                requests: JSON.parse(cachedData)
+            });
+        }
+
+        // Find pending requests SENT BY the logged-in user
+        const pendingRequests = await prisma.connectionRequest.findMany({
+            where: {
+                senderId: userId,
+                status: 'PENDING'
+            },
+            include: {
+                receiver: true,
+                thread: {
+                    include: {
+                        ThreadParticipant: true,
+                        messages: {
+                            take: 1,
+                            orderBy: {
+                                createdAt: 'asc'
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // Decrypt the initial message
+        const pendingRequestsInitialMessage = pendingRequests.map(req => {
+            const firstMessage = req.thread?.messages[0];
+            let decrypted = req.message;
+
+            if (firstMessage && key) {
+                try {
+                    decrypted = decrypt(
+                        firstMessage.content,
+                        key,
+                        firstMessage.iv,
+                        firstMessage.authTag
+                    ) || "Hi, I want to connect!";
+                } catch (e) {
+                    console.error("Decryption failed");
+                }
+            }
+
+            return {
+                ...req,
+                introMessage: decrypted
+            };
+        });
+
+        // Cache the outgoing requests for one hour
+        await redis.set(
+            cacheKey,
+            JSON.stringify(pendingRequestsInitialMessage),
+            'EX',
+            3600
+        );
+
+        return res.status(200).json({
+            message: "Sent requests fetched successfully",
+            requests: pendingRequestsInitialMessage
+        });
+
+    } catch (error) {
+        console.error("Get Sent Requests Error:", error);
+
+        return res.status(500).json({
+            message: "Failed to fetch sent requests",
+            error
+        });
+    }
+};
